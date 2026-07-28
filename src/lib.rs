@@ -44,7 +44,10 @@ use remotemedia_plugin_sdk::{FfiNodeBox, FfiNodeFactory, FfiNode_TO};
 
 use crate::whisper_bind::*;
 
+mod silero_vad_node;
 mod whisper_bind;
+
+pub use silero_vad_node::{GGmlSileroVadConfig, GGmlSileroVadFactory, GGmlSileroVadNode};
 
 // ---------------------------------------------------------------------------
 // Raw-context holder. whisper_context is a C opaque pointer that is neither
@@ -130,6 +133,13 @@ impl CtxHolder {
             _ => std::ptr::null(),
         };
 
+        // VAD backstop: never decode (near-)silent input. Speech RMS is
+        // typically 1e-2..1e-1; this only trips on true silence, so it cannot
+        // clip real speech but guarantees no blank audio reaches the model.
+        if is_silence(&pcm, 1e-3) {
+            return Ok((String::new(), String::new(), Vec::new()));
+        }
+
         let ret = unsafe { whisper_full(ctx, params, pcm.as_ptr(), pcm.len() as i32) };
         if ret != 0 {
             return Err(format!("whisper_full returned {ret}"));
@@ -143,20 +153,26 @@ impl CtxHolder {
             let t0 = unsafe { whisper_full_get_segment_t0(ctx, i) };
             let t1 = unsafe { whisper_full_get_segment_t1(ctx, i) };
             let text_ptr = unsafe { whisper_full_get_segment_text(ctx, i) };
-            let text = if text_ptr.is_null() {
+            let raw = if text_ptr.is_null() {
                 String::new()
             } else {
                 unsafe { std::ffi::CStr::from_ptr(text_ptr) }
                     .to_string_lossy()
                     .into_owned()
             };
+            let text = raw.trim();
+            // Drop whisper.cpp's non-speech sentinels ([BLANK_AUDIO] etc.) and
+            // empty segments so they never become transcript text.
+            if is_whisper_sentinel(text) {
+                continue;
+            }
             let start = t0 as f64 / 100.0;
             let end = t1 as f64 / 100.0;
             if !full.is_empty() {
                 full.push(' ');
             }
-            full.push_str(text.trim());
-            segments.push((text.trim().to_string(), start, end));
+            full.push_str(text);
+            segments.push((text.to_string(), start, end));
         }
 
         let lang_id = unsafe { whisper_full_lang_id(ctx) };
@@ -390,7 +406,7 @@ impl Whisper for WhisperCpp {
 
 /// Downmix interleaved multi-channel f32 PCM to mono by averaging channels,
 /// then resample to 16 kHz if needed.
-fn normalize_to_16k_mono(samples: &[f32], sample_rate: u32, channels: u32) -> Vec<f32> {
+pub(crate) fn normalize_to_16k_mono(samples: &[f32], sample_rate: u32, channels: u32) -> Vec<f32> {
     let ch = channels as usize;
     let mono = if ch <= 1 {
         samples.to_vec()
@@ -430,7 +446,7 @@ fn resample_linear(input: &[f32], from_hz: f64, to_hz: f64) -> Vec<f32> {
     out
 }
 
-fn runtime_data_kind(d: &RuntimeData) -> &'static str {
+pub(crate) fn runtime_data_kind(d: &RuntimeData) -> &'static str {
     match d {
         RuntimeData::Audio { .. } => "Audio",
         RuntimeData::Video { .. } => "Video",
@@ -440,6 +456,26 @@ fn runtime_data_kind(d: &RuntimeData) -> &'static str {
         RuntimeData::Text(_) => "Text",
         _ => "Other",
     }
+}
+
+/// whisper.cpp labels non-speech segments with bracketed sentinel tokens
+/// (e.g. `[BLANK_AUDIO]`, `[_BEG_]`, `[_END_]`). These are not real transcript
+/// text and must never be forwarded to the UI.
+fn is_whisper_sentinel(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || (t.starts_with('[') && t.ends_with(']'))
+}
+
+/// Minimal energy gate so (near-)silent windows are never handed to the
+/// decoder. The upstream service already VAD-gates capture; this is a cheap
+/// backstop that guarantees no blank audio reaches whisper.cpp (and therefore
+/// no `[BLANK_AUDIO]` flash in the UI).
+fn is_silence(pcm: &[f32], threshold: f32) -> bool {
+    if pcm.is_empty() {
+        return true;
+    }
+    let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
+    rms < threshold
 }
 
 // ---------------------------------------------------------------------------
@@ -534,4 +570,4 @@ impl FfiNodeFactory for WhisperCppFactory {
     }
 }
 
-remotemedia_plugin_sdk::plugin_export!(WhisperCppFactory);
+remotemedia_plugin_sdk::plugin_export!(WhisperCppFactory, GGmlSileroVadFactory);
