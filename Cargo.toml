@@ -79,13 +79,10 @@ thiserror = "1"
 # struct. Needs libclang (present in the holo toolchain image + on the host).
 bindgen = "0.70"
 
-# ---------------------------------------------------------------------------
-# whisper.cpp FFI linkage.
-#
-# We link the *already-built* `libwhisper.so` from the whisper-asr tree
-# (Vulkan + CPU, compiled in the holo toolchain image). The build dir is
-# located via WHISPER_ASR_DIR (default: ../whisper-asr, i.e. the sibling
-# checkout created alongside this plugin). build.rs emits `-L` / `-l`.
-# The Vulkan backend (libggml-vulkan.so) is dlopen()'d by libwhisper at
-# runtime and needs libvulkan.so.1 on the target (present on the Deck).
-# ---------------------------------------------------------------------------
+# Dev deps for the integration smoke test (tests/ggml_silero_vad_smoke.rs) —
+# it loads the built plugin via abi_stable exactly like the host does.
+[dev-dependencies]
+remotemedia-plugin-sdk = { git = "https://github.com/RemoteMedia-SDK/remotemedia-plugin-sdk", rev = "44e02a9d24b1427cce48bc32ef837142787d0ba3" }
+abi_stable = "0.11"
+async-ffi = "0.5"
+futures = "0.3"
