@@ -1,0 +1,91 @@
+[package]
+name = "whisper-cpp-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Dependency-isolated RemoteMedia SDK plugin (Path 3 — hand-rolled
+# loadable cdylib), built on whisper.cpp's Vulkan support.
+#
+# Isolation strategy (mirrors pyannote-rs / llama-cpp-plugin):
+#   * This crate is its own workspace root — fully decoupled from the
+#     main `remotemedia-sdk` workspace AND the host crate. That keeps
+#     the plugin's `remotemedia-plugin-sdk` pin from being unified
+#     against whatever the host resolves, so the abi_stable /
+#     loadable-node-abi layout stays stable across the dlopen boundary.
+#   * It does NOT depend on `remotemedia-core`. The plugin talks to the
+#     host purely through the skinny `remotemedia-plugin-sdk` umbrella
+#     (types + traits + FFI adapter + `plugin_export!()` macro) and
+#     `abi_stable` types. Only `abi_stable::std_types::*` and
+#     `async_ffi::FfiFuture` cross the boundary.
+#   * The actual ASR work is done by whisper.cpp (ggerganov), which is a
+#     C/C++ ggml project built separately in `../whisper-asr` (Vulkan +
+#     CPU). This plugin FFI-links that build's `libwhisper.so` via
+#     `build.rs` — so the ~200k-LOC ggml/Vulkan C++ toolchain is NOT in
+#     this crate's cargo dependency graph at all. The host's candle
+#     `whisper` node (and its ort/candle tree) is completely unaware of
+#     this plugin; consumers opt into whisper.cpp by loading the .so.
+#
+# Result: a self-contained `.so` that dlopen's whisper.cpp with the
+# Deck's RDNA2 Vulkan backend, without perturbing any host dependency.
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = 0
+
+[profile.dev]
+opt-level = 1
+debug = 1
+incremental = true
+
+[lib]
+name = "whisper_cpp_plugin"
+crate-type = ["cdylib"]
+
+# `plugin-export` gates the `abi_stable` root-module symbol for dlopen.
+[features]
+default = ["plugin-export"]
+plugin-export = []
+
+# Point the SDK git dep at the local checkout so the build needs no network
+# and stays in lockstep with the in-tree `remotemedia-plugin-sdk`. This keeps
+# the plugin dependency-isolated from the host (no `remotemedia-core`), while
+# still resolving `remotemedia-plugin-sdk` to real source.
+[patch."https://github.com/RemoteMedia-SDK/remotemedia-plugin-sdk"]
+remotemedia-plugin-sdk = { path = "../remotemedia-plugin-sdk/crates/plugin-sdk" }
+remotemedia-traits = { path = "../remotemedia-plugin-sdk/crates/traits" }
+remotemedia-types = { path = "../remotemedia-plugin-sdk/crates/types" }
+loadable-node-abi = { path = "../remotemedia-plugin-sdk/crates/loadable-node-abi" }
+
+[dependencies]
+remotemedia-plugin-sdk = { git = "https://github.com/RemoteMedia-SDK/remotemedia-plugin-sdk", rev = "44e02a9d24b1427cce48bc32ef837142787d0ba3" }
+# `abi_stable` must be a direct dep so the `plugin_export!()` attribute
+# macros (`#[sabi_extern_fn]`, `#[export_root_module]`) resolve
+# `::abi_stable` at the crate root. Attribute-macro hygiene only — we
+# never name abi_stable types directly (they flow via the SDK re-exports).
+abi_stable = "0.11"
+async-trait = "0.1"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+[build-dependencies]
+# Generates exact-layout FFI bindings from whisper.h (incl. ggml.h) at build
+# time, so we never hand-reproduce the version-sensitive whisper_full_params
+# struct. Needs libclang (present in the holo toolchain image + on the host).
+bindgen = "0.70"
+
+# ---------------------------------------------------------------------------
+# whisper.cpp FFI linkage.
+#
+# We link the *already-built* `libwhisper.so` from the whisper-asr tree
+# (Vulkan + CPU, compiled in the holo toolchain image). The build dir is
+# located via WHISPER_ASR_DIR (default: ../whisper-asr, i.e. the sibling
+# checkout created alongside this plugin). build.rs emits `-L` / `-l`.
+# The Vulkan backend (libggml-vulkan.so) is dlopen()'d by libwhisper at
+# runtime and needs libvulkan.so.1 on the target (present on the Deck).
+# ---------------------------------------------------------------------------
