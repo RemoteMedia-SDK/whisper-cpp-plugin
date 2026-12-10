@@ -69,8 +69,8 @@ impl VadCtxHolder {
                 return Ok(());
             }
         }
-        let c_path = CString::new(model_path)
-            .map_err(|_| "model_path contained a NUL byte".to_string())?;
+        let c_path =
+            CString::new(model_path).map_err(|_| "model_path contained a NUL byte".to_string())?;
         let mut cparams = unsafe { whisper_vad_default_context_params() };
         cparams.use_gpu = use_gpu;
         cparams.n_threads = threads;
@@ -202,6 +202,7 @@ impl Default for GGmlSileroVadConfig {
 #[derive(Debug, Clone)]
 struct RollingState {
     triggered: bool,
+    temp_start_samples: usize,
     temp_end_samples: usize,
     current_sample: usize,
 }
@@ -210,6 +211,7 @@ impl Default for RollingState {
     fn default() -> Self {
         Self {
             triggered: false,
+            temp_start_samples: 0,
             temp_end_samples: 0,
             current_sample: 0,
         }
@@ -225,6 +227,10 @@ pub struct GGmlSileroVadNode {
     ctx: Arc<VadCtxHolder>,
     /// Per-session rolling state (keyed by session id; "default" otherwise).
     sessions: Mutex<std::collections::HashMap<String, RollingState>>,
+    /// The ggml Silero context contains recurrent model state. Reset it when
+    /// the input stream changes so an utterance cannot inherit the preceding
+    /// PTT session's hidden state.
+    active_session: Mutex<Option<String>>,
 }
 
 impl GGmlSileroVadNode {
@@ -233,7 +239,20 @@ impl GGmlSileroVadNode {
             config,
             ctx: Arc::new(VadCtxHolder::new()),
             sessions: Mutex::new(std::collections::HashMap::new()),
+            active_session: Mutex::new(None),
         }
+    }
+
+    fn begin_session(&self, session_key: &str) {
+        let mut active = self.active_session.lock();
+        if active.as_deref() == Some(session_key) {
+            return;
+        }
+        self.ctx.reset_state();
+        self.sessions
+            .lock()
+            .insert(session_key.to_string(), RollingState::default());
+        *active = Some(session_key.to_string());
     }
 
     fn effective_neg_threshold(&self) -> f32 {
@@ -254,6 +273,7 @@ impl GGmlSileroVadNode {
                 self.config.threads,
             )
             .map_err(Error::Execution)?;
+        self.begin_session(session_key);
 
         let (rms, peak) = if mono16k.is_empty() {
             (0.0_f32, 0.0_f32)
@@ -270,7 +290,10 @@ impl GGmlSileroVadNode {
             ((sum_sq / mono16k.len() as f64).sqrt() as f32, pk)
         };
 
-        let speech_prob = self.ctx.detect_window_prob(&mono16k).map_err(Error::Execution)?;
+        let speech_prob = self
+            .ctx
+            .detect_window_prob(&mono16k)
+            .map_err(Error::Execution)?;
         let neg_threshold = self.effective_neg_threshold();
 
         let mut is_speech_start = false;
@@ -284,23 +307,32 @@ impl GGmlSileroVadNode {
 
             if speech_prob >= self.config.threshold {
                 if !state.triggered {
-                    is_speech_start = true;
-                    state.triggered = true;
+                    state.temp_start_samples += mono16k.len();
+                    let speech_ms = (state.temp_start_samples as f32 / sr as f32 * 1000.0) as u32;
+                    if speech_ms >= self.config.min_speech_duration_ms {
+                        is_speech_start = true;
+                        state.triggered = true;
+                        state.temp_start_samples = 0;
+                    }
                 }
                 state.temp_end_samples = 0;
             } else if state.triggered {
+                state.temp_start_samples = 0;
                 if speech_prob >= neg_threshold {
                     state.temp_end_samples = 0;
                 } else {
                     state.temp_end_samples += mono16k.len();
-                    let silence_ms =
-                        (state.temp_end_samples as f32 / sr as f32 * 1000.0) as u32;
+                    let silence_ms = (state.temp_end_samples as f32 / sr as f32 * 1000.0) as u32;
                     if silence_ms >= self.config.min_silence_duration_ms {
                         is_speech_end = true;
                         state.triggered = false;
                         state.temp_end_samples = 0;
                     }
                 }
+            } else {
+                // Speech must be continuous for `min_speech_duration_ms`; a
+                // below-threshold window resets a speculative start.
+                state.temp_start_samples = 0;
             }
 
             state.current_sample += mono16k.len();
@@ -345,13 +377,19 @@ impl AsyncStreamingNode for GGmlSileroVadNode {
     }
 
     async fn process(&self, data: RuntimeData) -> Result<RuntimeData, Error> {
-        let (samples, sample_rate, channels) = match &data {
+        let (samples, sample_rate, channels, session_key) = match &data {
             RuntimeData::Audio {
                 samples,
                 sample_rate,
                 channels,
+                stream_id,
                 ..
-            } => (samples.as_slice(), *sample_rate, *channels),
+            } => (
+                samples.as_slice(),
+                *sample_rate,
+                *channels,
+                stream_id.as_deref().unwrap_or("default"),
+            ),
             other => {
                 return Err(Error::InvalidData(format!(
                     "GGmlSileroVad expects RuntimeData::Audio, got {}",
@@ -360,7 +398,7 @@ impl AsyncStreamingNode for GGmlSileroVadNode {
             }
         };
         let mono16k = self.to_16k_mono(samples, sample_rate, channels);
-        let event = self.evaluate(mono16k, "default")?;
+        let event = self.evaluate(mono16k, session_key)?;
         Ok(RuntimeData::Json(event))
     }
 
@@ -373,21 +411,25 @@ impl AsyncStreamingNode for GGmlSileroVadNode {
     where
         F: FnMut(RuntimeData) -> Result<(), Error> + Send,
     {
-        let session_key = session_id.unwrap_or_else(|| "default".to_string());
-
-        let (samples, sample_rate, channels) = match &data {
+        let (samples, sample_rate, channels, stream_id) = match &data {
             RuntimeData::Audio {
                 samples,
                 sample_rate,
                 channels,
+                stream_id,
                 ..
-            } => (samples.clone(), *sample_rate, *channels),
+            } => (samples.clone(), *sample_rate, *channels, stream_id.clone()),
             // Pass through unexpected data types (control messages, etc.).
             other => {
                 callback(other.clone())?;
                 return Ok(1);
             }
         };
+
+        let session_key = stream_id
+            .clone()
+            .or(session_id)
+            .unwrap_or_else(|| "default".to_string());
 
         let mono16k = self.to_16k_mono(&samples, sample_rate, channels);
         let event = self.evaluate(mono16k, &session_key)?;
@@ -399,7 +441,7 @@ impl AsyncStreamingNode for GGmlSileroVadNode {
             samples,
             sample_rate,
             channels,
-            stream_id: None,
+            stream_id,
             timestamp_us: None,
             arrival_ts_us: None,
             metadata: None,
@@ -418,6 +460,7 @@ impl VoiceActivityDetectorBackend for GGmlSileroVadNode {
             let mut map = self.sessions.lock();
             map.insert(session_id.to_string(), RollingState::default());
         }
+        *self.active_session.lock() = None;
         self.ctx.reset_state();
     }
 
@@ -444,8 +487,7 @@ impl FfiNodeFactory for GGmlSileroVadFactory {
     }
 
     fn create(&self, params: RString) -> RResult<FfiNodeBox, RString> {
-        let cfg: GGmlSileroVadConfig =
-            serde_json::from_str(params.as_str()).unwrap_or_default();
+        let cfg: GGmlSileroVadConfig = serde_json::from_str(params.as_str()).unwrap_or_default();
 
         ROk(FfiNode_TO::from_value(
             StreamingNodeFfiAdapter::new(GGmlSileroVadNode::new(cfg)),
